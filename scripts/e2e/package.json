@@ -1,0 +1,8 @@
+{
+  "name": "iot-telemetry-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Browser end-to-end checks. Uses your installed Chrome (set CHROME_PATH if it is not in the default macOS location).",
+  "scripts": { "restart": "node restart.mjs" },
+  "dependencies": { "puppeteer-core": "24.10.0" }
+}

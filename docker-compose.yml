@@ -1,0 +1,102 @@
+# Full stack: TimescaleDB + Go backend + React (nginx) + device simulator.
+#
+#   make init   # once: writes .env with a unique topic namespace
+#   make up     # build and start everything, wait until healthy
+#
+# Start order is driven by healthchecks, not just container start:
+#   timescaledb (pg_isready) -> backend (/readyz: DB + MQTT) -> web (nginx)
+# The simulator only needs the broker, so it starts independently.
+
+name: iot-telemetry
+
+x-mqtt: &mqtt
+  MQTT_URL: ${MQTT_URL:-mqtt://broker.emqx.io:1883}
+  MQTT_USERNAME: ${MQTT_USERNAME:-}
+  MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+  TOPIC_ROOT: ${TOPIC_ROOT:-iot-assessment}
+  TOPIC_NAMESPACE: ${TOPIC_NAMESPACE:?TOPIC_NAMESPACE is not set - run `make init` first}
+
+services:
+  timescaledb:
+    image: timescale/timescaledb:2.32.2-pg17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-iot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-iot}
+      POSTGRES_DB: ${POSTGRES_DB:-iot}
+      TIMESCALEDB_TELEMETRY: "off"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "${DB_PORT:-55432}:5432" # exposed so you can run EXPLAIN ANALYZE from the host
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    environment:
+      <<: *mqtt
+      DATABASE_URL: postgres://${POSTGRES_USER:-iot}:${POSTGRES_PASSWORD:-iot}@timescaledb:5432/${POSTGRES_DB:-iot}?sslmode=disable
+      HTTP_ADDR: ":8080"
+      DB_BATCH_SIZE: ${DB_BATCH_SIZE:-200}
+      DB_BATCH_INTERVAL: ${DB_BATCH_INTERVAL:-500ms}
+      MQTT_SESSION_EXPIRY: ${MQTT_SESSION_EXPIRY:-1h}
+      ALERT_TEMP_C: ${ALERT_TEMP_C:-45}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    ports:
+      - "${BACKEND_PORT:-8081}:8080" # direct API access: /metrics, curl, etc.
+    healthcheck:
+      test: ["CMD", "/app/backend", "healthcheck"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 5s
+    stop_grace_period: 20s # time for the ordered shutdown (flush last batch)
+    restart: unless-stopped
+
+  web:
+    build: ./web
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    restart: unless-stopped
+
+  simulator:
+    build: ./simulator
+    environment:
+      <<: *mqtt
+      DEVICE_COUNT: ${DEVICE_COUNT:-5}
+      PUBLISH_INTERVAL: ${PUBLISH_INTERVAL:-5s}
+      BBOX: ${BBOX:-8.0,68.0,35.5,97.5}
+      REGION: ${REGION:-india}
+      SEED: ${SEED:-}
+      SIM_CHAOS: ${SIM_CHAOS:-false}
+      CHAOS_RATE: ${CHAOS_RATE:-0.15}
+      CONTROL_ADDR: ":8090"
+    ports:
+      - "${SIM_CONTROL_PORT:-8090}:8090" # demo control: power sensors off/on
+    stop_grace_period: 10s
+    restart: unless-stopped
+
+  # Optional local broker:  make up-local
+  mosquitto:
+    profiles: ["local-broker"]
+    image: eclipse-mosquitto:2.0.22
+    volumes:
+      - ./deploy/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+    ports:
+      - "${MQTT_PORT:-1883}:1883"
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  mosquitto-data:
